@@ -1,0 +1,58 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+type State struct {
+	stream  uint64
+	palette []uint32
+	ids     []uint64
+	rows    []OutputLine
+}
+
+func (s *State) Update(in *Input) Frame {
+	// Only palette entries addressable by a uint16 pen affect the frame.
+	palette := in.Palette[:min(len(in.Palette), 1<<16)]
+	valid := len(s.rows)
+	if s.stream != in.Stream || !slices.Equal(s.palette, palette) {
+		s.stream = in.Stream
+		s.palette = append(s.palette[:0], palette...)
+		valid = 0
+	}
+	n := len(in.Lines)
+	if n > cap(s.rows) {
+		s.rows = make([]OutputLine, n)
+		s.ids = make([]uint64, n)
+		valid = 0
+	}
+	s.rows = s.rows[:n]
+	s.ids = s.ids[:n]
+	for i, line := range in.Lines {
+		if i < valid && s.ids[i] == line.ID {
+			continue
+		}
+		s.ids[i] = line.ID
+		s.rows[i].render(line.Cells, palette)
+	}
+	return Frame{Lines: s.rows, X: in.X, Y: in.Y}
+}
+
+func (row *OutputLine) render(cells []Cell, palette []uint32) {
+	if cap(row.Marks) < len(cells) {
+		row.Marks = make([]Mark, len(cells))
+		row.Text = make([]byte, 0, len(cells)*utf8.UTFMax)
+	}
+	marks := row.Marks[:len(cells)]
+	text := row.Text[:0]
+	for i, c := range cells {
+		var color uint32
+		if int(c.Pen) < len(palette) {
+			color = palette[c.Pen]
+		}
+		marks[i] = Mark{len(text), color, c.Width, c.Flags}
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}

@@ -1,0 +1,180 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+// State owns both the previous input snapshot and the reusable frame.
+type State struct {
+	*frameCache
+}
+
+type frameCache struct {
+	owner   *State
+	lines   []OutputLine
+	cells   [][]Cell
+	palette []uint32
+}
+
+func (s *State) Update(in *Input) Frame {
+	n := len(in.Lines)
+	if n == 0 {
+		s.frameCache = nil
+		return Frame{X: in.X, Y: in.Y}
+	}
+	// A copied State must not overwrite another State's frame.
+	if s.frameCache == nil || s.owner != s || n > cap(s.lines) {
+		s.frameCache = &frameCache{owner: s, lines: make([]OutputLine, n), cells: make([][]Cell, n)}
+	} else if n != len(s.lines) {
+		if n < len(s.lines) {
+			clear(s.lines[n:])
+			clear(s.cells[n:])
+		}
+		s.lines = s.lines[:n]
+		s.cells = s.cells[:n]
+	}
+	// A uint16 pen cannot address any later palette entries.
+	palette := in.Palette[:min(len(in.Palette), 1<<16)]
+	if !samePalette(s.palette, palette) {
+		s.palette = append(s.palette[:0], palette...)
+		for i, line := range in.Lines {
+			s.rebuild(i, line.Cells)
+		}
+	} else {
+		s.refresh(in.Lines)
+	}
+	return Frame{Lines: s.lines, X: in.X, Y: in.Y}
+}
+
+// Compare rows in bulk. A rectangular frame can reuse the same comparison
+// for all rows. Other widths fall back to comparing smaller blocks.
+func (s *frameCache) refresh(lines []Line) {
+	width := len(lines[0].Cells)
+	var equal func([]Cell, []Cell) bool
+	switch width {
+	case 16:
+		equal = func(a, b []Cell) bool { return *(*[16]Cell)(a) == *(*[16]Cell)(b) }
+	case 32:
+		equal = func(a, b []Cell) bool { return *(*[32]Cell)(a) == *(*[32]Cell)(b) }
+	case 48:
+		equal = func(a, b []Cell) bool { return *(*[48]Cell)(a) == *(*[48]Cell)(b) }
+	case 64:
+		equal = func(a, b []Cell) bool { return *(*[64]Cell)(a) == *(*[64]Cell)(b) }
+	case 80:
+		equal = func(a, b []Cell) bool { return *(*[80]Cell)(a) == *(*[80]Cell)(b) }
+	case 96:
+		equal = func(a, b []Cell) bool { return *(*[96]Cell)(a) == *(*[96]Cell)(b) }
+	case 112:
+		equal = func(a, b []Cell) bool { return *(*[112]Cell)(a) == *(*[112]Cell)(b) }
+	case 128:
+		equal = func(a, b []Cell) bool { return *(*[128]Cell)(a) == *(*[128]Cell)(b) }
+	default:
+		equal = sameCells
+	}
+	for i, line := range lines {
+		old, cells := s.cells[i], line.Cells
+		if len(old) == len(cells) {
+			if len(cells) == width {
+				if equal(old, cells) {
+					continue
+				}
+			} else if sameCells(old, cells) {
+				continue
+			}
+			if patch(&s.lines[i], old, cells, s.palette) {
+				continue
+			}
+		}
+		s.rebuild(i, cells)
+	}
+}
+
+func (s *frameCache) rebuild(i int, cells []Cell) {
+	s.cells[i] = append(s.cells[i][:0], cells...)
+	render(&s.lines[i], cells, s.palette)
+}
+
+// patch can reuse all offsets as long as each replacement fits its slot.
+// A size change makes the caller rebuild the row, including earlier edits.
+func patch(row *OutputLine, old, cells []Cell, palette []uint32) bool {
+	for j := 0; j < len(cells); {
+		if len(cells)-j >= 8 && *(*[8]Cell)(old[j:]) == *(*[8]Cell)(cells[j:]) {
+			j += 8
+			continue
+		}
+		end := min(j+8, len(cells))
+		for ; j < end; j++ {
+			c := cells[j]
+			if c == old[j] {
+				continue
+			}
+			if utf8.RuneLen(c.Glyph) != utf8.RuneLen(old[j].Glyph) {
+				return false
+			}
+			m := &row.Marks[j]
+			utf8.EncodeRune(row.Text[m.Offset:], c.Glyph)
+			m.Color = 0
+			if int(c.Pen) < len(palette) {
+				m.Color = palette[c.Pen]
+			}
+			m.Width, m.Flags = c.Width, c.Flags
+			old[j] = c
+		}
+	}
+	return true
+}
+
+func render(row *OutputLine, cells []Cell, palette []uint32) {
+	marks := row.Marks
+	if cap(marks) < len(cells) {
+		marks = make([]Mark, len(cells))
+	}
+	marks = marks[:len(cells)]
+	text := row.Text[:0]
+	if cap(text) < len(cells) {
+		text = make([]byte, 0, len(cells))
+	}
+	for j, c := range cells {
+		var color uint32
+		if int(c.Pen) < len(palette) {
+			color = palette[c.Pen]
+		}
+		marks[j] = Mark{len(text), color, c.Width, c.Flags}
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}
+
+// Compare full blocks as arrays so Go can use bulk memory comparisons.
+func sameCells(a, b []Cell) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for len(a) >= 64 {
+		if *(*[64]Cell)(a) != *(*[64]Cell)(b) {
+			return false
+		}
+		a, b = a[64:], b[64:]
+	}
+	for len(a) >= 16 {
+		if *(*[16]Cell)(a) != *(*[16]Cell)(b) {
+			return false
+		}
+		a, b = a[16:], b[16:]
+	}
+	return slices.Equal(a, b)
+}
+
+func samePalette(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for len(a) >= 128 {
+		if *(*[128]uint32)(a) != *(*[128]uint32)(b) {
+			return false
+		}
+		a, b = a[128:], b[128:]
+	}
+	return slices.Equal(a, b)
+}

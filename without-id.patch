@@ -1,0 +1,14 @@
+--- model.go
++++ model.go
+@@ -14,3 +13,0 @@
+-	// Within a stream, equal IDs guarantee equal cell contents for a line.
+-	// Different IDs can have identical contents. IDs can repeat across streams.
+-	ID uint64
+--- display_test.go
++++ display_test.go
+@@ -15 +14,0 @@
+-		a.Lines[y].ID = uint64(y + 1)
+@@ -63 +61,0 @@
+-	a.Lines[4].ID = 10
+@@ -89 +86,0 @@
+-		r.ID = uint64(h + 1 + k*h + i)

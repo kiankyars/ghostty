@@ -1,0 +1,107 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+type State struct {
+	stream  uint64
+	palette []uint32
+	ids     []uint64
+	rows    []OutputLine
+	cells   [][]Cell
+}
+
+// Compare large palettes in blocks so Go can use bulk equality.
+func samePalette(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for len(a) >= 128 {
+		if *(*[128]uint32)(a) != *(*[128]uint32)(b) {
+			return false
+		}
+		a, b = a[128:], b[128:]
+	}
+	return slices.Equal(a, b)
+}
+
+func (s *State) Update(in *Input) Frame {
+	// Only palette entries addressable by a uint16 pen affect the frame.
+	palette := in.Palette[:min(len(in.Palette), 1<<16)]
+	valid := len(s.rows)
+	if s.stream != in.Stream || !samePalette(s.palette, palette) {
+		s.stream = in.Stream
+		s.palette = append(s.palette[:0], palette...)
+		valid = 0
+	}
+	n := len(in.Lines)
+	if n > cap(s.rows) {
+		s.rows = make([]OutputLine, n)
+		s.ids = make([]uint64, n)
+		s.cells = make([][]Cell, n)
+		valid = 0
+	}
+	s.rows = s.rows[:n]
+	s.ids = s.ids[:n]
+	s.cells = s.cells[:n]
+	for i, line := range in.Lines {
+		if i < valid && s.ids[i] == line.ID {
+			continue
+		}
+		s.ids[i] = line.ID
+		row, old := &s.rows[i], s.cells[i]
+		if i < valid && len(old) == len(line.Cells) && patch(row, old, line.Cells, palette) {
+			continue
+		}
+		s.cells[i] = append(old[:0], line.Cells...)
+		render(row, line.Cells, palette)
+	}
+	return Frame{Lines: s.rows, X: in.X, Y: in.Y}
+}
+
+func mark(c Cell, offset int, palette []uint32) Mark {
+	var color uint32
+	if int(c.Pen) < len(palette) {
+		color = palette[c.Pen]
+	}
+	return Mark{offset, color, c.Width, c.Flags}
+}
+
+// Same-size substitutions preserve all subsequent byte offsets.
+// If an encoding changes size the caller rebuilds the whole row.
+func patch(row *OutputLine, old, cells []Cell, palette []uint32) bool {
+	for i := 0; i < len(cells); {
+		if len(cells)-i >= 8 && *(*[8]Cell)(cells[i:]) == *(*[8]Cell)(old[i:]) {
+			i += 8
+			continue
+		}
+		c := cells[i]
+		if c != old[i] {
+			if utf8.RuneLen(c.Glyph) != utf8.RuneLen(old[i].Glyph) {
+				return false
+			}
+			offset := row.Marks[i].Offset
+			utf8.EncodeRune(row.Text[offset:], c.Glyph)
+			row.Marks[i] = mark(c, offset, palette)
+			old[i] = c
+		}
+		i++
+	}
+	return true
+}
+
+func render(row *OutputLine, cells []Cell, palette []uint32) {
+	if cap(row.Marks) < len(cells) {
+		row.Marks = make([]Mark, len(cells))
+		row.Text = make([]byte, 0, len(cells)*utf8.UTFMax)
+	}
+	marks := row.Marks[:len(cells)]
+	text := row.Text[:0]
+	for i, c := range cells {
+		marks[i] = mark(c, len(text), palette)
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}

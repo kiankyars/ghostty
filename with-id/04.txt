@@ -1,0 +1,160 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+type State struct {
+	cache *frameCache
+}
+
+// A copied State must not mutate the original State's frame.
+type frameCache struct {
+	owner   *State
+	stream  uint64
+	palette []uint32
+	ids     []uint64
+	rows    []OutputLine
+	cells   [][]Cell
+}
+
+// Compare in blocks so Go can use bulk equality.
+func samePalette(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for len(a) >= 256 {
+		if *(*[256]uint32)(a) != *(*[256]uint32)(b) {
+			return false
+		}
+		a, b = a[256:], b[256:]
+	}
+	for len(a) >= 32 {
+		if *(*[32]uint32)(a) != *(*[32]uint32)(b) {
+			return false
+		}
+		a, b = a[32:], b[32:]
+	}
+	return slices.Equal(a, b)
+}
+
+func (s *State) Update(in *Input) Frame {
+	// Only palette entries addressable by a uint16 pen affect the frame.
+	palette := in.Palette[:min(len(in.Palette), 1<<16)]
+	lines := in.Lines
+	c := s.cache
+	if c == nil || c.owner != s {
+		c = &frameCache{owner: s}
+		s.cache = c
+	}
+	ids := c.ids
+	if len(lines) != len(ids) || c.stream != in.Stream || !samePalette(c.palette, palette) {
+		c.rebuild(in, palette)
+	} else {
+		// Try the cursor row first, then verify every line ID.
+		y := in.Y
+		if uint(y) < uint(len(lines)) && lines[y].ID != ids[y] {
+			ids[y] = lines[y].ID
+			c.change(y, lines[y].Cells, palette, in.X)
+		}
+		if !sameIDs(lines, ids) {
+			for i := range lines {
+				if lines[i].ID != ids[i] {
+					ids[i] = lines[i].ID
+					c.change(i, lines[i].Cells, palette, in.X)
+				}
+			}
+		}
+	}
+	return Frame{Lines: c.rows, X: in.X, Y: in.Y}
+}
+
+// Accumulate differences without a branch for each line.
+func sameIDs(lines []Line, ids []uint64) bool {
+	var diff uint64
+	for len(lines) >= 4 {
+		a, b := (*[4]Line)(lines), (*[4]uint64)(ids)
+		diff |= (a[0].ID ^ b[0]) | (a[1].ID ^ b[1]) | (a[2].ID ^ b[2]) | (a[3].ID ^ b[3])
+		lines, ids = lines[4:], ids[4:]
+	}
+	for i := range lines {
+		diff |= lines[i].ID ^ ids[i]
+	}
+	return diff == 0
+}
+
+func (s *frameCache) rebuild(in *Input, palette []uint32) {
+	s.stream = in.Stream
+	s.palette = append(s.palette[:0], palette...)
+	n := len(in.Lines)
+	if n > cap(s.rows) {
+		s.rows = make([]OutputLine, n)
+		s.ids = make([]uint64, n)
+		s.cells = make([][]Cell, n)
+	}
+	s.rows = s.rows[:n]
+	s.ids = s.ids[:n]
+	s.cells = s.cells[:n]
+	for i, line := range in.Lines {
+		s.ids[i] = line.ID
+		s.cells[i] = append(s.cells[i][:0], line.Cells...)
+		render(&s.rows[i], line.Cells, palette)
+	}
+}
+
+func sameCells(a, b []Cell) bool {
+	for len(a) >= 64 {
+		if *(*[64]Cell)(a) != *(*[64]Cell)(b) {
+			return false
+		}
+		a, b = a[64:], b[64:]
+	}
+	for len(a) >= 16 {
+		if *(*[16]Cell)(a) != *(*[16]Cell)(b) {
+			return false
+		}
+		a, b = a[16:], b[16:]
+	}
+	return slices.Equal(a, b)
+}
+
+func (s *frameCache) change(i int, cells []Cell, palette []uint32, x int) {
+	row, old := &s.rows[i], s.cells[i]
+	// Try a substitution at the cursor column. Always verify the entire
+	// line against the private copy, since the cursor is just a hint.
+	if len(cells) == len(old) && uint(x) < uint(len(cells)) {
+		prev, c := old[x], cells[x]
+		old[x] = c
+		if sameCells(old, cells) && utf8.RuneLen(prev.Glyph) == utf8.RuneLen(c.Glyph) {
+			offset := row.Marks[x].Offset
+			utf8.EncodeRune(row.Text[offset:], c.Glyph)
+			row.Marks[x] = mark(c, offset, palette)
+			return
+		}
+	}
+	s.cells[i] = append(old[:0], cells...)
+	render(row, cells, palette)
+}
+
+func mark(c Cell, offset int, palette []uint32) Mark {
+	var color uint32
+	if int(c.Pen) < len(palette) {
+		color = palette[c.Pen]
+	}
+	return Mark{offset, color, c.Width, c.Flags}
+}
+
+func render(row *OutputLine, cells []Cell, palette []uint32) {
+	if cap(row.Marks) < len(cells) {
+		row.Marks = make([]Mark, len(cells))
+		row.Text = make([]byte, 0, len(cells)*utf8.UTFMax)
+	}
+	marks := row.Marks[:len(cells)]
+	text := row.Text[:0]
+	for i, c := range cells {
+		marks[i] = mark(c, len(text), palette)
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}

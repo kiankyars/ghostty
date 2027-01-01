@@ -1,0 +1,28 @@
+package display
+
+import "unicode/utf8"
+
+type State struct {
+	lines []OutputLine
+}
+
+func (s *State) Update(in *Input) Frame {
+	if len(in.Lines) > cap(s.lines) {
+		s.lines = make([]OutputLine, len(in.Lines))
+	}
+	s.lines = s.lines[:len(in.Lines)]
+	for i, line := range in.Lines {
+		row := &s.lines[i]
+		row.Text = row.Text[:0]
+		row.Marks = row.Marks[:0]
+		for _, c := range line.Cells {
+			var color uint32
+			if int(c.Pen) < len(in.Palette) {
+				color = in.Palette[c.Pen]
+			}
+			row.Marks = append(row.Marks, Mark{len(row.Text), color, c.Width, c.Flags})
+			row.Text = utf8.AppendRune(row.Text, c.Glyph)
+		}
+	}
+	return Frame{Lines: s.lines, X: in.X, Y: in.Y}
+}

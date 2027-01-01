@@ -1,0 +1,19 @@
+--- verify_test.go
++++ verify_test.go
+@@ -24 +23,0 @@
+-	var uid uint64
+@@ -32 +30,0 @@
+-			uid = 100
+@@ -53,3 +50,0 @@
+-			r = &a.Lines[len(a.Lines)-1]
+-			uid++
+-			r.ID = uid
+@@ -59,2 +53,0 @@
+-			uid++
+-			r.ID = uid
+@@ -75,3 +67,0 @@
+-			if line.ID != want.Lines[y].ID {
+-				t.Fatal("line ID changed")
+-			}
+@@ -140 +129,0 @@
+-		row.ID = uint64(31 + k*30 + y)

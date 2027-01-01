@@ -1,0 +1,205 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+type State struct {
+	cache *frameCache
+}
+
+// A copied State must not mutate the original State's frame.
+type frameCache struct {
+	owner   *State
+	top     uint64
+	current int
+	views   [2]view
+}
+
+type view struct {
+	stream     uint64
+	paletteLen int
+	start      int
+	colors     []uint32
+	lo, hi     int // All in-range pens in this view lie in [lo, hi).
+	ids        []uint64
+	rows       []OutputLine
+	cells      [][]Cell
+}
+
+// Keep a contiguous snapshot covering every used pen. Round small spans
+// up to one block so the common comparison needs no loop or tail.
+const colorBlock = 64
+
+func (v *view) snapshot(palette []uint32) {
+	v.paletteLen = len(palette)
+	start, end := v.lo, v.hi
+	if end <= start {
+		start, end = 0, 0
+	} else if end-start <= colorBlock && len(palette) >= colorBlock {
+		start = min(start, len(palette)-colorBlock)
+		end = start + colorBlock
+	}
+	v.start = start
+	v.colors = append(v.colors[:0], palette[start:end]...)
+}
+
+func (v *view) samePalette(palette []uint32) bool {
+	if v.paletteLen != len(palette) {
+		return false
+	}
+	b := palette[v.start:]
+	if len(v.colors) == colorBlock {
+		return *(*[colorBlock]uint32)(v.colors) == *(*[colorBlock]uint32)(b)
+	}
+	return equalColors(v.colors, b[:len(v.colors)])
+}
+
+func equalColors(a, b []uint32) bool {
+	for len(a) >= 256 {
+		if *(*[256]uint32)(a) != *(*[256]uint32)(b) {
+			return false
+		}
+		a, b = a[256:], b[256:]
+	}
+	for len(a) >= 32 {
+		if *(*[32]uint32)(a) != *(*[32]uint32)(b) {
+			return false
+		}
+		a, b = a[32:], b[32:]
+	}
+	return slices.Equal(a, b)
+}
+
+func (s *State) Update(in *Input) Frame {
+	// Only palette entries addressable by a uint16 pen affect the frame.
+	palette := in.Palette[:min(len(in.Palette), 1<<16)]
+	lines := in.Lines
+	c := s.cache
+	if c == nil || c.owner != s {
+		c = &frameCache{owner: s}
+		s.cache = c
+	}
+	// A change at the top can mean the viewport moved. Keep the
+	// previous view intact and verify the other one before reuse.
+	if len(lines) != 0 && lines[0].ID != c.top {
+		c.top = lines[0].ID
+		c.current ^= 1
+	}
+	v := &c.views[c.current]
+	if v.stream != in.Stream || len(lines) != len(v.ids) || !v.samePalette(palette) {
+		v.stream = in.Stream
+		v.lo, v.hi = len(palette), 0
+		v.rebuild(lines, palette)
+		v.snapshot(palette)
+	} else if !sameIDs(lines, v.ids) {
+		v.update(lines, palette, in.X)
+	}
+	return Frame{Lines: v.rows, X: in.X, Y: in.Y}
+}
+
+func (v *view) update(lines []Line, palette []uint32, x int) {
+	for i := range lines {
+		if lines[i].ID != v.ids[i] {
+			v.ids[i] = lines[i].ID
+			v.change(i, lines[i].Cells, palette, x)
+		}
+	}
+	// Previously unused colors may have changed since the last snapshot.
+	if v.lo < v.start || v.hi > v.start+len(v.colors) {
+		v.snapshot(palette)
+	}
+}
+
+// Accumulate differences without a branch for each line.
+func sameIDs(lines []Line, ids []uint64) bool {
+	if len(lines) != len(ids) {
+		return false
+	}
+	var diff uint64
+	i := 3
+	for ; i < len(lines); i += 4 {
+		diff |= (lines[i-3].ID ^ ids[i-3]) | (lines[i-2].ID ^ ids[i-2]) |
+			(lines[i-1].ID ^ ids[i-1]) | (lines[i].ID ^ ids[i])
+	}
+	for i -= 3; i < len(lines); i++ {
+		diff |= lines[i].ID ^ ids[i]
+	}
+	return diff == 0
+}
+
+func (v *view) rebuild(lines []Line, palette []uint32) {
+	n := len(lines)
+	if n > cap(v.rows) {
+		v.rows = make([]OutputLine, n)
+		v.ids = make([]uint64, n)
+		v.cells = make([][]Cell, n)
+	}
+	v.rows = v.rows[:n]
+	v.ids = v.ids[:n]
+	v.cells = v.cells[:n]
+	for i, line := range lines {
+		v.ids[i] = line.ID
+		v.cells[i] = append(v.cells[i][:0], line.Cells...)
+		v.render(&v.rows[i], line.Cells, palette)
+	}
+}
+
+func sameCells(a, b []Cell) bool {
+	for len(a) >= 64 {
+		if *(*[64]Cell)(a) != *(*[64]Cell)(b) {
+			return false
+		}
+		a, b = a[64:], b[64:]
+	}
+	for len(a) >= 16 {
+		if *(*[16]Cell)(a) != *(*[16]Cell)(b) {
+			return false
+		}
+		a, b = a[16:], b[16:]
+	}
+	return slices.Equal(a, b)
+}
+
+func (v *view) change(i int, cells []Cell, palette []uint32, x int) {
+	row, old := &v.rows[i], v.cells[i]
+	// Try a substitution at the cursor column. Always verify the entire
+	// line against the private copy, since the cursor is just a hint.
+	if len(cells) == len(old) && uint(x) < uint(len(cells)) {
+		prev, c := old[x], cells[x]
+		old[x] = c
+		if sameCells(old, cells) && utf8.RuneLen(prev.Glyph) == utf8.RuneLen(c.Glyph) {
+			offset := row.Marks[x].Offset
+			utf8.EncodeRune(row.Text[offset:], c.Glyph)
+			row.Marks[x] = v.mark(c, offset, palette)
+			return
+		}
+	}
+	v.cells[i] = append(old[:0], cells...)
+	v.render(row, cells, palette)
+}
+
+func (v *view) mark(c Cell, offset int, palette []uint32) Mark {
+	var color uint32
+	if int(c.Pen) < len(palette) {
+		v.lo = min(v.lo, int(c.Pen))
+		v.hi = max(v.hi, int(c.Pen)+1)
+		color = palette[c.Pen]
+	}
+	return Mark{offset, color, c.Width, c.Flags}
+}
+
+func (v *view) render(row *OutputLine, cells []Cell, palette []uint32) {
+	if cap(row.Marks) < len(cells) {
+		row.Marks = make([]Mark, len(cells))
+		row.Text = make([]byte, 0, len(cells)*utf8.UTFMax)
+	}
+	marks := row.Marks[:len(cells)]
+	text := row.Text[:0]
+	for i, c := range cells {
+		marks[i] = v.mark(c, len(text), palette)
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}

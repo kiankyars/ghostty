@@ -1,0 +1,142 @@
+package display
+
+import (
+	"slices"
+	"unicode/utf8"
+)
+
+// State owns both the previous input snapshot and the reusable frame.
+type State struct {
+	lines   []OutputLine
+	cells   [][]Cell
+	palette []uint32
+}
+
+func (s *State) Update(in *Input) Frame {
+	n := len(in.Lines)
+	if n > cap(s.lines) {
+		s.lines = make([]OutputLine, n)
+		s.cells = make([][]Cell, n)
+	} else {
+		if n < len(s.lines) {
+			clear(s.lines[n:])
+			clear(s.cells[n:])
+		}
+		s.lines = s.lines[:n]
+		s.cells = s.cells[:n]
+	}
+	colorsChanged := !samePalette(s.palette, in.Palette)
+	if colorsChanged {
+		s.palette = append(s.palette[:0], in.Palette...)
+	}
+	for i, line := range in.Lines {
+		old, cells := s.cells[i], line.Cells
+		if !colorsChanged && len(old) == len(cells) {
+			if sameCells(old, cells) {
+				continue
+			}
+			if patch(&s.lines[i], old, cells, in.Palette) {
+				continue
+			}
+		}
+		s.cells[i] = append(old[:0], cells...)
+		render(&s.lines[i], cells, in.Palette)
+	}
+	return Frame{Lines: s.lines, X: in.X, Y: in.Y}
+}
+
+// patch can reuse all offsets as long as each replacement fits its slot.
+// A size change makes the caller rebuild the row, including earlier edits.
+func patch(row *OutputLine, old, cells []Cell, palette []uint32) bool {
+	for j := 0; j < len(cells); {
+		if len(cells)-j >= 8 && *(*[8]Cell)(old[j:]) == *(*[8]Cell)(cells[j:]) {
+			j += 8
+			continue
+		}
+		end := min(j+8, len(cells))
+		for ; j < end; j++ {
+			c := cells[j]
+			if c == old[j] {
+				continue
+			}
+			if utf8.RuneLen(c.Glyph) != utf8.RuneLen(old[j].Glyph) {
+				return false
+			}
+			m := &row.Marks[j]
+			utf8.EncodeRune(row.Text[m.Offset:], c.Glyph)
+			m.Color = 0
+			if int(c.Pen) < len(palette) {
+				m.Color = palette[c.Pen]
+			}
+			m.Width, m.Flags = c.Width, c.Flags
+			old[j] = c
+		}
+	}
+	return true
+}
+
+func render(row *OutputLine, cells []Cell, palette []uint32) {
+	marks := row.Marks
+	if cap(marks) < len(cells) {
+		marks = make([]Mark, len(cells))
+	}
+	marks = marks[:len(cells)]
+	text := row.Text[:0]
+	if cap(text) < len(cells) {
+		text = make([]byte, 0, len(cells))
+	}
+	for j, c := range cells {
+		var color uint32
+		if int(c.Pen) < len(palette) {
+			color = palette[c.Pen]
+		}
+		marks[j] = Mark{len(text), color, c.Width, c.Flags}
+		text = utf8.AppendRune(text, c.Glyph)
+	}
+	row.Marks, row.Text = marks, text
+}
+
+// Compare equal-length rows in bulk. Use one array comparison for the
+// remaining complete 16-cell blocks, then check any partial block.
+func sameCells(a, b []Cell) bool {
+	for len(a) >= 128 {
+		if *(*[128]Cell)(a) != *(*[128]Cell)(b) {
+			return false
+		}
+		a, b = a[128:], b[128:]
+	}
+	n := len(a) &^ 15
+	var equal bool
+	switch n / 16 {
+	case 0:
+		equal = true
+	case 1:
+		equal = *(*[16]Cell)(a) == *(*[16]Cell)(b)
+	case 2:
+		equal = *(*[32]Cell)(a) == *(*[32]Cell)(b)
+	case 3:
+		equal = *(*[48]Cell)(a) == *(*[48]Cell)(b)
+	case 4:
+		equal = *(*[64]Cell)(a) == *(*[64]Cell)(b)
+	case 5:
+		equal = *(*[80]Cell)(a) == *(*[80]Cell)(b)
+	case 6:
+		equal = *(*[96]Cell)(a) == *(*[96]Cell)(b)
+	case 7:
+		equal = *(*[112]Cell)(a) == *(*[112]Cell)(b)
+	}
+	return equal && (n == len(a) || slices.Equal(a[n:], b[n:]))
+}
+
+func samePalette(a, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for len(a) >= 128 {
+		if *(*[128]uint32)(a) != *(*[128]uint32)(b) {
+			return false
+		}
+		a, b = a[128:], b[128:]
+	}
+	return slices.Equal(a, b)
+}
